@@ -1,0 +1,23 @@
+# PR triage labels; applied by .github/workflows/labeler.yml
+tests:
+  - changed-files:
+      - any-glob-to-any-file: "**/*_test.go"
+docs:
+  - changed-files:
+      - any-glob-to-any-file: "**/*.md"
+ci:
+  - changed-files:
+      - any-glob-to-any-file: ".github/**"
+      - any-glob-to-any-file: "hack/**"
+deps:
+  - changed-files:
+      - any-glob-to-any-file: "go.mod"
+      - any-glob-to-any-file: "go.sum"
+      - any-glob-to-any-file: "vendor/**"
+
+deployment:
+  - changed-files:
+      - any-glob-to-any-file: "deployment/**"
+examples:
+  - changed-files:
+      - any-glob-to-any-file: "examples/**"
