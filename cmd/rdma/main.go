@@ -137,12 +137,19 @@ func (plugin *rdmaCniPlugin) moveRdmaDevToNs(rdmaDev, nsPath string) error {
 	return nil
 }
 
+var errSourceNSGone = errors.New("source network namespace is gone")
+
 // Move RDMA device from namespace to current (default) namespace
 func (plugin *rdmaCniPlugin) moveRdmaDevFromNs(rdmaDev, nsPath string) error {
 	log.Debug().Msgf("INFO: moving RDMA device %s from namespace %s to default namespace", rdmaDev, nsPath)
 
 	sourceNs, err := plugin.nsManager.GetNS(nsPath)
 	if err != nil {
+		// GetNS can lose the path during either Statfs or the subsequent Open.
+		var missingNamespace ns.NSPathNotExistErr
+		if errors.As(err, &missingNamespace) || errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s: %w", errSourceNSGone, nsPath, err)
+		}
 		return fmt.Errorf("failed to open network namespace %s: %w", nsPath, err)
 	}
 	defer sourceNs.Close()
@@ -265,8 +272,7 @@ func (plugin *rdmaCniPlugin) CmdDel(args *skel.CmdArgs) error {
 	// path is still set.
 	if args.Netns != "" {
 		err = plugin.moveRdmaDevFromNs(rdmaState.ContainerRdmaDevName, args.Netns)
-		var missingNamespace ns.NSPathNotExistErr
-		if err != nil && !errors.As(err, &missingNamespace) {
+		if err != nil && !errors.Is(err, errSourceNSGone) {
 			return fmt.Errorf(
 				"failed to restore RDMA device %s to default namespace: %w", rdmaState.ContainerRdmaDevName, err)
 		}

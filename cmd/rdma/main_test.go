@@ -115,9 +115,13 @@ func (dns *dummyNetNs) Close() error {
 }
 
 type dummyNsMananger struct {
+	openErr error
 }
 
 func (nsm *dummyNsMananger) GetNS(nspath string) (ns.NetNS, error) {
+	if nsm.openErr != nil {
+		return nil, nsm.openErr
+	}
 	return &dummyNetNs{path: nspath, fd: 17}, nil
 }
 
@@ -298,6 +302,19 @@ var _ = Describe("Main", func() {
 			Entry("with a missing path", true),
 		)
 
+		It("cleans up if the namespace disappears between checking the path and opening it", func() {
+			conf := generateNetConfCmdDel("rdma-net")
+			args := generateArgs("/proc/12444/ns/net", "container-1", "net1", &conf)
+			dummyNsMgr.openErr = &os.PathError{Op: "open", Path: args.Netns, Err: os.ErrNotExist}
+			ref := cache.StateRef("some-ref")
+			stateCacheMock.On("GetStateRef", conf.Name, args.ContainerID, args.IfName).Return(ref).Once()
+			stateCacheMock.On("Load", ref, mock.Anything).Return(nil).Once()
+			stateCacheMock.On("Delete", ref).Return(nil).Once()
+
+			Expect(plugin.CmdDel(&args)).To(Succeed())
+			Expect(stateCacheMock.AssertExpectations(GinkgoT())).To(BeTrue())
+		})
+
 		It("keeps DEL successful when cache deletion fails after the namespace is gone", func() {
 			conf := generateNetConfCmdDel("rdma-cleanup-failure")
 			args := generateArgs("", "container-1", "net1", &conf)
@@ -340,7 +357,7 @@ var _ = Describe("Main", func() {
 			})
 			targetNs, err := dummyNsMgr.GetCurrentNS()
 			Expect(err).NotTo(HaveOccurred(), "the restore failure fixture must provide the default namespace")
-			restoreErr := errors.New("restore failed")
+			restoreErr := fmt.Errorf("restore failed: %w", os.ErrNotExist)
 			rdmaMgrMock.On("MoveRdmaDevToNs", state.ContainerRdmaDevName, targetNs).Return(restoreErr)
 
 			err = plugin.CmdDel(&args)
