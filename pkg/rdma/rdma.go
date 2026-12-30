@@ -1,15 +1,20 @@
 package rdma
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/containernetworking/plugins/pkg/ns"
+	"github.com/rs/zerolog/log"
 )
 
 const (
 	RdmaSysModeExclusive = "exclusive"
 	RdmaSysModeShared    = "shared"
 )
+
+// ErrRdmaLinkNotFound indicates that an RDMA link was not found in the current network namespace.
+var ErrRdmaLinkNotFound = errors.New("RDMA link not found")
 
 func NewRdmaManager() Manager {
 	return &rdmaManagerNetlink{rdmaOps: newRdmaBasicOps()}
@@ -27,6 +32,8 @@ type Manager interface {
 	GetSystemRdmaMode() (string, error)
 	// Set RDMA subsystem namespace awareness mode ["exclusive" | "shared"]
 	SetSystemRdmaMode(mode string) error
+	// Set RDMA device name in the current network namespace
+	SetRdmaDevName(rdmaDev string, name string) error
 }
 
 type rdmaManagerNetlink struct {
@@ -65,4 +72,34 @@ func (rmn *rdmaManagerNetlink) GetSystemRdmaMode() (string, error) {
 // Set RDMA subsystem namespace awareness mode ["exclusive" | "shared"]
 func (rmn *rdmaManagerNetlink) SetSystemRdmaMode(mode string) error {
 	return rmn.rdmaOps.RdmaSystemSetNetnsMode(mode)
+}
+
+// SetRdmaDevName sets the RDMA device name from rdmaDev to name in the current network namespace.
+// It is a no-op when name is empty or identical to rdmaDev.
+func (rmn *rdmaManagerNetlink) SetRdmaDevName(rdmaDev string, name string) error {
+	if name == "" || rdmaDev == name {
+		return nil
+	}
+	log.Debug().Msgf("setting RDMA device %s name to %s", rdmaDev, name)
+
+	rdmaLink, err := rmn.rdmaOps.RdmaLinkByName(rdmaDev)
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrRdmaLinkNotFound, rdmaDev, err)
+	}
+	if rdmaLink == nil {
+		return fmt.Errorf("%w: %s", ErrRdmaLinkNotFound, rdmaDev)
+	}
+
+	// Check if another RDMA device in this network namespace already has the target name.
+	if existingLink, lookupErr := rmn.rdmaOps.RdmaLinkByName(name); lookupErr == nil && existingLink != nil {
+		if existingLink.Attrs.Index == rdmaLink.Attrs.Index {
+			return nil
+		}
+		return fmt.Errorf("RDMA device with name %s already exists", name)
+	}
+
+	if err := rmn.rdmaOps.RdmaLinkSetName(rdmaLink, name); err != nil {
+		return fmt.Errorf("failed to set RDMA device %s name to %s: %w", rdmaDev, name, err)
+	}
+	return nil
 }

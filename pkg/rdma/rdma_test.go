@@ -1,6 +1,7 @@
 package rdma
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -130,6 +131,89 @@ var _ = Describe("Rdma Manager", func() {
 				rdmaOpsMock.AssertExpectations(t)
 				Expect(err).To(HaveOccurred())
 			})
+		})
+	})
+
+	Describe("Test SetRdmaDevName()", func() {
+		notFoundErr := errors.New("Rdma device rdma_new not found")
+
+		It("Should do nothing when target name is empty", func() {
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "")
+			Expect(err).NotTo(HaveOccurred())
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkByName", mock.Anything)
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkSetName", mock.Anything, mock.Anything)
+		})
+
+		It("Should do nothing when target name equals current name", func() {
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "mlx5_0")
+			Expect(err).NotTo(HaveOccurred())
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkByName", mock.Anything)
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkSetName", mock.Anything, mock.Anything)
+		})
+
+		It("Should rename RDMA device when target name is not in use", func() {
+			link := &netlink.RdmaLink{Attrs: netlink.RdmaLinkAttrs{Index: 1}}
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(link, nil).Once()
+			rdmaOpsMock.On("RdmaLinkByName", "rdma_new").Return(nil, notFoundErr).Once()
+			rdmaOpsMock.On("RdmaLinkSetName", link, "rdma_new").Return(nil).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(err).NotTo(HaveOccurred())
+			rdmaOpsMock.AssertExpectations(t)
+		})
+
+		It("Should succeed without renaming when target name resolves to the same link", func() {
+			link := &netlink.RdmaLink{Attrs: netlink.RdmaLinkAttrs{Index: 1}}
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(link, nil).Once()
+			rdmaOpsMock.On("RdmaLinkByName", "rdma_new").Return(link, nil).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(err).NotTo(HaveOccurred())
+			rdmaOpsMock.AssertExpectations(t)
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkSetName", mock.Anything, mock.Anything)
+		})
+
+		It("Should fail when another RDMA device already has the target name", func() {
+			link := &netlink.RdmaLink{Attrs: netlink.RdmaLinkAttrs{Index: 1}}
+			existingLink := &netlink.RdmaLink{Attrs: netlink.RdmaLinkAttrs{Index: 2}}
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(link, nil).Once()
+			rdmaOpsMock.On("RdmaLinkByName", "rdma_new").Return(existingLink, nil).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(err).To(MatchError(ContainSubstring("already exists")))
+			rdmaOpsMock.AssertExpectations(t)
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkSetName", mock.Anything, mock.Anything)
+		})
+
+		It("Should return ErrRdmaLinkNotFound when source RDMA device is not found", func() {
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(nil, errors.New("not found")).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(err).To(MatchError(ContainSubstring("RDMA link not found")))
+			Expect(errors.Is(err, ErrRdmaLinkNotFound)).To(BeTrue())
+			rdmaOpsMock.AssertExpectations(t)
+			rdmaOpsMock.AssertNotCalled(t, "RdmaLinkSetName", mock.Anything, mock.Anything)
+		})
+
+		It("Should return ErrRdmaLinkNotFound without panic when source RDMA link is nil", func() {
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(nil, nil).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(errors.Is(err, ErrRdmaLinkNotFound)).To(BeTrue())
+			rdmaOpsMock.AssertExpectations(t)
+		})
+
+		It("Should propagate error when RdmaLinkSetName fails", func() {
+			link := &netlink.RdmaLink{Attrs: netlink.RdmaLinkAttrs{Index: 1}}
+			setErr := errors.New("netlink set name failed")
+			rdmaOpsMock.On("RdmaLinkByName", "mlx5_0").Return(link, nil).Once()
+			rdmaOpsMock.On("RdmaLinkByName", "rdma_new").Return(nil, notFoundErr).Once()
+			rdmaOpsMock.On("RdmaLinkSetName", link, "rdma_new").Return(setErr).Once()
+
+			err := rdmaManager.SetRdmaDevName("mlx5_0", "rdma_new")
+			Expect(err).To(MatchError(ContainSubstring("failed to set RDMA device mlx5_0 name to rdma_new")))
+			Expect(errors.Is(err, setErr)).To(BeTrue())
+			rdmaOpsMock.AssertExpectations(t)
 		})
 	})
 })

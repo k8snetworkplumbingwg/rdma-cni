@@ -64,12 +64,58 @@ For a Kubernetes deployment, each SR-IOV capable worker node should have:
   "type": "rdma",
   "args": {
     "cni": {
-      "debug": true
+      "debug": true,
+      "rdmaDeviceName": "custom-rdma"
     }
   }
 }
 ```
 > __*Note:*__ "args" keyword is optional.
+
+### RDMA device naming
+RDMA-CNI moves the RDMA device associated with the network interface into the container's network namespace
+and sets its name inside the container namespace:
+- By default, the RDMA device is named `rdma_<interface>` (for example, `rdma_net1` for interface `net1`).
+- Optional `rdmaDeviceName` under `args.cni` overrides the default RDMA device name (for example, `custom-rdma`).
+
+Upon `cmdDel`, RDMA-CNI restores the original RDMA device name inside the container namespace before moving
+the device back to the default namespace.
+
+Renaming is performed inside the container network namespace (after moving the device in `cmdAdd` and before
+moving it back in `cmdDel`), so multiple pods can use the same RDMA device name without conflicting in the
+default namespace.
+
+### Setting `rdmaDeviceName` with Multus
+When RDMA-CNI is chained after a delegate plugin such as `sriov`, Multus injects `cni-args` from the
+`k8s.v1.cni.cncf.io/networks` annotation into `args.cni` of every plugin in the NetworkAttachmentDefinition's
+`plugins` list, including RDMA-CNI.
+
+For example, given a NetworkAttachmentDefinition `sriov-rdma-net` whose `spec.config` chains `sriov` and `rdma`:
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sriov-rdma-client
+  annotations:
+    k8s.v1.cni.cncf.io/networks: |
+      [
+        {
+          "name": "sriov-rdma-net",
+          "cni-args": {
+            "rdmaDeviceName": "rdma_r1"
+          }
+        }
+      ]
+spec:
+  containers:
+    - name: rdma-app
+      image: centos/tools
+```
+Inside the pod, the RDMA device will be named `rdma_r1`:
+```console
+$ ls -l /sys/class/infiniband/
+lrwxrwxrwx 1 root root 0 ... rdma_r1 -> ../../devices/pci0000:00/.../infiniband/rdma_r1
+```
 
 # Deployment
 

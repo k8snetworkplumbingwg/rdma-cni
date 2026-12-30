@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -38,7 +39,7 @@ func generateNetConfCmdDel(netName string) rdmaTypes.RdmaNetConf {
 	}
 }
 
-func generateNetConfCmdAdd(netName, cIfname, deviceID string) rdmaTypes.RdmaNetConf {
+func generateNetConfCmdAdd(netName, cIfname, deviceID, rdmaDevName string) rdmaTypes.RdmaNetConf {
 	prevResult := current.Result{
 		CNIVersion: "0.4.0",
 		Interfaces: []*current.Interface{{
@@ -66,6 +67,7 @@ func generateNetConfCmdAdd(netName, cIfname, deviceID string) rdmaTypes.RdmaNetC
 			PrevResult:    nil,
 		},
 		DeviceID: deviceID,
+		Args:     rdmaTypes.CNIArgs{CNI: rdmaTypes.RdmaCNIArgs{RDMADeviceName: rdmaDevName}},
 	}
 }
 
@@ -228,18 +230,20 @@ var _ = Describe("Main", func() {
 			It("Should succeed and move Rdma device associated with provided PCI DeviceID to Namespace", func() {
 				pciDev := "0000:04:00.5"
 				netName := "rdma-net"
-				rdmaDev := "mlx5_4"
+				origRdmaDev := "mlx5_4"
 				cIfname := "net1"
+				rdmaDev := rdmaDevPrefix + cIfname
 				cid := "a1b2c3d4e5f6"
 				cnsPath := "/proc/12444/ns/net"
 				cns, _ := dummyNsMgr.GetNS(cnsPath)
-				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev)
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, "")
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
 				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
-				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{rdmaDev}, nil)
-				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, rdmaDev).Return(nil).Once().NotBefore(moveCall)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
-				expectedState := generateRdmaNetState(pciDev, rdmaDev, rdmaDev)
+				expectedState := generateRdmaNetState(pciDev, origRdmaDev, rdmaDev)
 				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil)
 				err := plugin.CmdAdd(&args)
 				Expect(err).ToNot(HaveOccurred())
@@ -249,26 +253,145 @@ var _ = Describe("Main", func() {
 			It("Should succeed and move Rdma device associated with auxiliary device DeviceID to Namespace", func() {
 				auxDev := "mlx5_core.sf.6"
 				netName := "rdma-net"
-				rdmaDev := "mlx5_6"
+				origRdmaDev := "mlx5_6"
 				cIfname := "net2"
+				rdmaDev := rdmaDevPrefix + cIfname
 				cid := "a6b5c4d3e2f1"
 				cnsPath := "/proc/11142/ns/net"
 				cns, _ := dummyNsMgr.GetNS(cnsPath)
-				netconf := generateNetConfCmdAdd(netName, cIfname, auxDev)
+				netconf := generateNetConfCmdAdd(netName, cIfname, auxDev, "")
 				args := generateArgs(cnsPath, cid, cIfname, &netconf)
 				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
-				rdmaMgrMock.On("GetRdmaDevsForAuxDev", auxDev).Return([]string{rdmaDev}, nil)
-				rdmaMgrMock.On("MoveRdmaDevToNs", rdmaDev, cns).Return(nil)
+				rdmaMgrMock.On("GetRdmaDevsForAuxDev", auxDev).Return([]string{origRdmaDev}, nil)
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, rdmaDev).Return(nil).Once().NotBefore(moveCall)
 				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
-				expectedState := generateRdmaNetState(auxDev, rdmaDev, rdmaDev)
+				expectedState := generateRdmaNetState(auxDev, origRdmaDev, rdmaDev)
 				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil)
 				err := plugin.CmdAdd(&args)
 				Expect(err).ToNot(HaveOccurred())
 				rdmaMgrMock.AssertExpectations(t)
 				stateCacheMock.AssertExpectations(t)
 			})
+			It("Should succeed and rename RDMA device in container namespace with custom rdmaDeviceName", func() {
+				pciDev := "0000:04:00.5"
+				netName := "sriov-rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				cns, _ := dummyNsMgr.GetNS(cnsPath)
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, customRdmaDev)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				renameCall := rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, customRdmaDev).
+					Return(nil).Once().NotBefore(moveCall)
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				expectedState := generateRdmaNetState(pciDev, origRdmaDev, customRdmaDev)
+				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).
+					Return(nil).Once().NotBefore(renameCall)
+
+				err := plugin.CmdAdd(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+			It("Should not rename RDMA device when custom rdmaDeviceName equals original name", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				cns, _ := dummyNsMgr.GetNS(cnsPath)
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, origRdmaDev)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				expectedState := generateRdmaNetState(pciDev, origRdmaDev, origRdmaDev)
+				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), &expectedState).Return(nil).Once()
+
+				err := plugin.CmdAdd(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertNotCalled(t, "SetRdmaDevName", mock.Anything, mock.Anything)
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
 		})
-		// TODO(adrian): Add additional tests to cover bad flows / differen network configurations
+		Context("Bad flows", func() {
+			It("Should fail on invalid rdmaDeviceName before moving RDMA device", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				cIfname := "net1"
+				for _, badName := range []string{strings.Repeat("a", maxRdmaDevNameLen+1), "invalid/name"} {
+					netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, badName)
+					args := generateArgs("/proc/12444/ns/net", "cid", cIfname, &netconf)
+					rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+					rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+
+					err := plugin.CmdAdd(&args)
+					Expect(err).To(MatchError(ContainSubstring("invalid RDMA device name")))
+				}
+				rdmaMgrMock.AssertNotCalled(t, "MoveRdmaDevToNs", mock.Anything, mock.Anything)
+				stateCacheMock.AssertNotCalled(t, "Save", mock.Anything, mock.Anything)
+			})
+			It("Should move RDMA device back to default namespace when rename in container fails", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cnsPath := "/proc/12444/ns/net"
+				cns, _ := dummyNsMgr.GetNS(cnsPath)
+				currNs, _ := dummyNsMgr.GetCurrentNS()
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, customRdmaDev)
+				args := generateArgs(cnsPath, "cid", cIfname, &netconf)
+				renameErr := errors.New("rename failed")
+				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, customRdmaDev).Return(renameErr).Once()
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, currNs).Return(nil).Once()
+
+				err := plugin.CmdAdd(&args)
+				Expect(err).To(MatchError(ContainSubstring("rename failed")))
+				Expect(errors.Is(err, renameErr)).To(BeTrue())
+				stateCacheMock.AssertNotCalled(t, "Save", mock.Anything, mock.Anything)
+				rdmaMgrMock.AssertExpectations(t)
+			})
+			It("Should restore original name and move RDMA device back when cache Save fails", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cnsPath := "/proc/12444/ns/net"
+				cns, _ := dummyNsMgr.GetNS(cnsPath)
+				currNs, _ := dummyNsMgr.GetCurrentNS()
+				netconf := generateNetConfCmdAdd(netName, cIfname, pciDev, customRdmaDev)
+				args := generateArgs(cnsPath, "cid", cIfname, &netconf)
+				saveErr := errors.New("cache save failed")
+				rdmaMgrMock.On("GetSystemRdmaMode").Return(rdma.RdmaSysModeExclusive, nil)
+				rdmaMgrMock.On("GetRdmaDevsForPciDev", pciDev).Return([]string{origRdmaDev}, nil)
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, cns).Return(nil).Once()
+				rdmaMgrMock.On("SetRdmaDevName", origRdmaDev, customRdmaDev).Return(nil).Once().NotBefore(moveCall)
+				restoreRenameCall := rdmaMgrMock.On("SetRdmaDevName", customRdmaDev, origRdmaDev).Return(nil).Once()
+				rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, currNs).Return(nil).Once().NotBefore(restoreRenameCall)
+				stateCacheMock.On("GetStateRef", netName, mock.Anything, cIfname).Return(cache.StateRef("some-ref"))
+				stateCacheMock.On("Save", mock.AnythingOfType("cache.StateRef"), mock.Anything).Return(saveErr).Once()
+
+				err := plugin.CmdAdd(&args)
+				Expect(err).To(MatchError(saveErr))
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+		})
 	})
 
 	Describe("Test CmdDel()", func() {
@@ -395,7 +518,125 @@ var _ = Describe("Main", func() {
 				stateCacheMock.AssertExpectations(t)
 			})
 		})
+		Context("Custom RDMA device name in cache", func() {
+			It("Should restore original RDMA device name in pod namespace before moving back", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				currNs, _ := dummyNsMgr.GetCurrentNS()
+				rdmaState := generateRdmaNetState(pciDev, origRdmaDev, customRdmaDev)
+				netconf := generateNetConfCmdDel(netName)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
+					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
+					*args.Get(1).(*rdmaTypes.RdmaNetState) = rdmaState
+				}).Once()
+				renameCall := rdmaMgrMock.On("SetRdmaDevName", customRdmaDev, origRdmaDev).Return(nil).Once()
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, currNs).
+					Return(nil).Once().NotBefore(renameCall)
+				stateCacheMock.On("Delete", cache.StateRef("some-ref")).Return(nil).Once().NotBefore(moveCall)
+
+				err := plugin.CmdDel(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+			It("Should retain cached state and fail DEL when rename back in pod namespace fails", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				rdmaState := generateRdmaNetState(pciDev, origRdmaDev, customRdmaDev)
+				netconf := generateNetConfCmdDel(netName)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				renameErr := errors.New("rename back failed")
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
+					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
+					*args.Get(1).(*rdmaTypes.RdmaNetState) = rdmaState
+				}).Once()
+				rdmaMgrMock.On("SetRdmaDevName", customRdmaDev, origRdmaDev).Return(renameErr).Once()
+
+				err := plugin.CmdDel(&args)
+				Expect(err).To(MatchError(ContainSubstring("rename back failed")))
+				Expect(errors.Is(err, renameErr)).To(BeTrue())
+				rdmaMgrMock.AssertNotCalled(t, "MoveRdmaDevToNs", mock.Anything, mock.Anything)
+				stateCacheMock.AssertNotCalled(t, "Delete", mock.Anything)
+			})
+			It("Should proceed with move back on DEL retry when device was already renamed back", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				cnsPath := "/proc/12444/ns/net"
+				currNs, _ := dummyNsMgr.GetCurrentNS()
+				rdmaState := generateRdmaNetState(pciDev, origRdmaDev, customRdmaDev)
+				netconf := generateNetConfCmdDel(netName)
+				args := generateArgs(cnsPath, cid, cIfname, &netconf)
+				notFoundErr := fmt.Errorf("%w: %s", rdma.ErrRdmaLinkNotFound, customRdmaDev)
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
+					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
+					*args.Get(1).(*rdmaTypes.RdmaNetState) = rdmaState
+				}).Once()
+				rdmaMgrMock.On("SetRdmaDevName", customRdmaDev, origRdmaDev).Return(notFoundErr).Once()
+				moveCall := rdmaMgrMock.On("MoveRdmaDevToNs", origRdmaDev, currNs).Return(nil).Once()
+				stateCacheMock.On("Delete", cache.StateRef("some-ref")).Return(nil).Once().NotBefore(moveCall)
+
+				err := plugin.CmdDel(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+			It("Should restore original name best-effort and delete cache when container namespace is gone", func() {
+				pciDev := "0000:04:00.5"
+				netName := "rdma-net"
+				origRdmaDev := "mlx5_4"
+				customRdmaDev := "rdma_r1"
+				cIfname := "net1"
+				cid := "a1b2c3d4e5f6"
+				rdmaState := generateRdmaNetState(pciDev, origRdmaDev, customRdmaDev)
+				netconf := generateNetConfCmdDel(netName)
+				args := generateArgs("", cid, cIfname, &netconf)
+				stateCacheMock.On("GetStateRef", netName, cid, cIfname).Return(cache.StateRef("some-ref"))
+				stateCacheMock.On("Load", mock.AnythingOfType("cache.StateRef"),
+					mock.AnythingOfType("*types.RdmaNetState")).Return(nil).Run(func(args mock.Arguments) {
+					*args.Get(1).(*rdmaTypes.RdmaNetState) = rdmaState
+				}).Once()
+				rdmaMgrMock.On("SetRdmaDevName", customRdmaDev, origRdmaDev).
+					Return(errors.New("device not found")).Once()
+				stateCacheMock.On("Delete", cache.StateRef("some-ref")).Return(nil).Once()
+
+				err := plugin.CmdDel(&args)
+				Expect(err).ToNot(HaveOccurred())
+				rdmaMgrMock.AssertNotCalled(t, "MoveRdmaDevToNs", mock.Anything, mock.Anything)
+				rdmaMgrMock.AssertExpectations(t)
+				stateCacheMock.AssertExpectations(t)
+			})
+		})
 		// TODO(adrian): Add additional tests to cover bad flows / different network configurations
+	})
+
+	Describe("Test parseConf()", func() {
+		It("Should parse rdmaDeviceName from args.cni in netconf JSON", func() {
+			conf := generateNetConfCmdAdd("rdma-net", "net1", "0000:04:00.5", "rdma_r1")
+			bytes, err := json.Marshal(conf)
+			Expect(err).NotTo(HaveOccurred())
+
+			parsed, err := plugin.parseConf(bytes, "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(parsed.Args.CNI.RDMADeviceName).To(Equal("rdma_r1"))
+		})
 	})
 
 	Describe("Test CmdCheck()", func() {
