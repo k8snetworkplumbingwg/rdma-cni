@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 
 	"github.com/containernetworking/cni/pkg/skel"
 	"github.com/containernetworking/cni/pkg/types"
@@ -40,6 +41,13 @@ var (
 	version = "master@git"
 	commit  = "unknown commit"
 	date    = "unknown date"
+)
+
+const (
+	// prefix for RDMA device names in container namespace
+	rdmaDevPrefix = "rdma_"
+	// maxRdmaDevNameLen is the maximum RDMA device name length (IB_DEVICE_NAME_MAX - 1)
+	maxRdmaDevNameLen = 63
 )
 
 type NsManager interface {
@@ -205,27 +213,39 @@ func (plugin *rdmaCniPlugin) CmdAdd(args *skel.CmdArgs) error {
 		}
 	}
 
-	// Move RDMA device to container namespace
-	rdmaDev, err := plugin.getRDMADevice(conf.DeviceID)
+	// Get original RDMA device name and desired container RDMA device name
+	rdmaDev, origRdmaDev, err := plugin.getRDMADevice(result, conf.Args.CNI, conf.DeviceID)
 	if err != nil {
 		return fmt.Errorf("failed to get RDMA device for device ID %s: %w", conf.DeviceID, err)
 	}
 
-	err = plugin.moveRdmaDevToNs(rdmaDev, args.Netns)
+	// Move RDMA device to container namespace first, then rename it inside the container
+	// namespace to avoid name collisions with devices of other pods in the default namespace.
+	err = plugin.moveRdmaDevToNs(origRdmaDev, args.Netns)
 	if err != nil {
-		return fmt.Errorf("failed to move RDMA device %s to namespace. %v", rdmaDev, err)
+		return fmt.Errorf("failed to move RDMA device %s to namespace. %w", origRdmaDev, err)
+	}
+
+	if err = plugin.setRdmaDevNameInNs(origRdmaDev, rdmaDev, args.Netns); err != nil {
+		// Rename failed in the container namespace, move the device back under its original name
+		if restoreErr := plugin.moveRdmaDevFromNs(origRdmaDev, args.Netns); restoreErr != nil {
+			return fmt.Errorf(
+				"failed to set RDMA device %s name to %s: %w (also failed to restore namespace: %v)",
+				origRdmaDev, rdmaDev, err, restoreErr)
+		}
+		return fmt.Errorf("failed to set RDMA device %s name to %s: %w", origRdmaDev, rdmaDev, err)
 	}
 
 	// Save RDMA state
 	state := rdmatypes.NewRdmaNetState()
 	state.DeviceID = conf.DeviceID
-	state.SandboxRdmaDevName = rdmaDev
+	state.SandboxRdmaDevName = origRdmaDev
 	state.ContainerRdmaDevName = rdmaDev
 	pRef := plugin.stateCache.GetStateRef(conf.Name, args.ContainerID, args.IfName)
 	err = plugin.stateCache.Save(pRef, &state)
 	if err != nil {
-		// Move RDMA dev back to current namespace
-		restoreErr := plugin.moveRdmaDevFromNs(state.ContainerRdmaDevName, args.Netns)
+		// Restore RDMA dev original name and move it back to current namespace
+		restoreErr := plugin.restoreRdmaDev(&state, args.Netns)
 		if restoreErr != nil {
 			return fmt.Errorf(
 				"save to cache failed %v, failed while restoring namespace for RDMA device %s. %v",
@@ -264,10 +284,19 @@ func (plugin *rdmaCniPlugin) CmdDel(args *skel.CmdArgs) error {
 	// An exited container may no longer have a namespace, but its cached state
 	// still needs to be removed.
 	if args.Netns != "" {
-		err = plugin.moveRdmaDevFromNs(rdmaState.ContainerRdmaDevName, args.Netns)
+		err = plugin.restoreRdmaDev(&rdmaState, args.Netns)
 		if err != nil {
 			return fmt.Errorf(
 				"failed to restore RDMA device %s to default namespace: %w", rdmaState.ContainerRdmaDevName, err)
+		}
+	} else if rdmaState.ContainerRdmaDevName != rdmaState.SandboxRdmaDevName {
+		// If the container namespace is already gone, the kernel has moved the RDMA device back
+		// to the default namespace under its container name. Restore its original name best-effort
+		// so DEL can still complete and clean up the cache.
+		if renameErr := plugin.rdmaManager.SetRdmaDevName(
+			rdmaState.ContainerRdmaDevName, rdmaState.SandboxRdmaDevName); renameErr != nil {
+			log.Warn().Msgf("failed to restore RDMA device %s name to %s in default namespace: %v",
+				rdmaState.ContainerRdmaDevName, rdmaState.SandboxRdmaDevName, renameErr)
 		}
 	}
 
@@ -278,28 +307,82 @@ func (plugin *rdmaCniPlugin) CmdDel(args *skel.CmdArgs) error {
 	return nil
 }
 
-// getRDMADevice returns the first RDMA device found for the given deviceID.
-func (plugin *rdmaCniPlugin) getRDMADevice(deviceID string) (string, error) {
+// restoreRdmaDev renames the RDMA device back to its original name inside the pod
+// namespace and moves it back to the default (current) namespace.
+func (plugin *rdmaCniPlugin) restoreRdmaDev(rdmaState *rdmatypes.RdmaNetState, nsPath string) error {
+	renameErr := plugin.setRdmaDevNameInNs(
+		rdmaState.ContainerRdmaDevName, rdmaState.SandboxRdmaDevName, nsPath)
+	if renameErr != nil {
+		if !errors.Is(renameErr, rdma.ErrRdmaLinkNotFound) {
+			return renameErr
+		}
+		// Device may have already been renamed back by a previous CmdDel attempt
+		// that failed while moving it out of the pod namespace. Proceed to move it
+		// back under its original name (fails if that name is absent as well).
+		log.Debug().Msgf("RDMA device %s not found in namespace %s, trying original name %s",
+			rdmaState.ContainerRdmaDevName, nsPath, rdmaState.SandboxRdmaDevName)
+	}
+	return plugin.moveRdmaDevFromNs(rdmaState.SandboxRdmaDevName, nsPath)
+}
+
+// setRdmaDevNameInNs sets the RDMA device name from rdmaDev to name inside the given network namespace.
+func (plugin *rdmaCniPlugin) setRdmaDevNameInNs(rdmaDev, name, nsPath string) error {
+	if rdmaDev == name || name == "" {
+		return nil
+	}
+
+	targetNs, err := plugin.nsManager.GetNS(nsPath)
+	if err != nil {
+		return fmt.Errorf("failed to open network namespace %s: %v", nsPath, err)
+	}
+	defer targetNs.Close()
+
+	err = targetNs.Do(func(_ ns.NetNS) error {
+		return plugin.rdmaManager.SetRdmaDevName(rdmaDev, name)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to set RDMA device %s name to %s: %w", rdmaDev, name, err)
+	}
+	return nil
+}
+
+// getRDMADevice returns the desired RDMA device name in the container and its original name in the default namespace.
+// The desired name is args.RDMADeviceName if provided, otherwise derived from the interface name with rdmaDevPrefix.
+func (plugin *rdmaCniPlugin) getRDMADevice(prev *current.Result,
+	args rdmatypes.RdmaCNIArgs, deviceID string) (string, string, error) {
 	var rdmaDevs []string
 	if utils.IsPCIAddress(deviceID) {
 		rdmaDevs = plugin.rdmaManager.GetRdmaDevsForPciDev(deviceID)
 		if len(rdmaDevs) == 0 {
-			return "", errors.New("no RDMA devices found")
+			return "", "", errors.New("no RDMA devices found")
 		}
 	} else {
 		rdmaDevs = plugin.rdmaManager.GetRdmaDevsForAuxDev(deviceID)
 		if len(rdmaDevs) == 0 {
-			return "", errors.New("no RDMA devices found")
+			return "", "", errors.New("no RDMA devices found")
 		}
 	}
 
 	if len(rdmaDevs) != 1 {
 		// Expecting exactly one RDMA device
-		return "", fmt.Errorf(
+		return "", "", fmt.Errorf(
 			"discovered more than one RDMA device %v. Unsupported state", rdmaDevs)
 	}
+	origRdmaDev := rdmaDevs[0]
+	targetRdmaDev := origRdmaDev
 
-	return rdmaDevs[0], nil
+	// use CNI interface name or user provided name as the RDMA device name
+	if prev != nil && len(prev.Interfaces) > 0 && prev.Interfaces[0] != nil && prev.Interfaces[0].Name != "" {
+		targetRdmaDev = rdmaDevPrefix + prev.Interfaces[0].Name
+	}
+	if args.RDMADeviceName != "" {
+		targetRdmaDev = args.RDMADeviceName
+	}
+	if len(targetRdmaDev) > maxRdmaDevNameLen || strings.ContainsAny(targetRdmaDev, "/\x00") {
+		return "", "", fmt.Errorf("invalid RDMA device name %q", targetRdmaDev)
+	}
+
+	return targetRdmaDev, origRdmaDev, nil
 }
 
 func setupLogging() {
